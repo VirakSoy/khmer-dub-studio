@@ -587,6 +587,47 @@ input[type="range"] {
   flex-direction: column;
 }
 
+.live-job-banner {
+  padding: 10px 14px;
+  background: #1b1914;
+  border-bottom: 1px solid rgba(229, 169, 59, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.live-job-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.live-job-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid rgba(229, 169, 59, 0.25);
+  border-top-color: var(--accent-amber);
+  animation: kd-spin 0.75s linear infinite;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+@keyframes kd-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .timeline-toolbar {
   padding: 8px 14px;
   background: var(--bg-surface);
@@ -660,7 +701,7 @@ input[type="range"] {
 
 .line-card {
   display: grid;
-  grid-template-columns: 24px 128px 165px 1fr 142px;
+  grid-template-columns: 24px 154px 165px 1fr 142px;
   gap: 10px;
   align-items: start;
   padding: 9px 10px;

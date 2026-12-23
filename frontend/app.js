@@ -49,13 +49,40 @@ function fmtTime(sec) {
 function setStatus(text, mode = "ready", progress = null) {
   els.statusText.textContent = text;
   els.statusIndicator.className = `status-dot ${mode}`;
-  if (progress !== null && progress >= 0) {
+  const pct = progress !== null && progress >= 0 ? Math.min(100, Math.max(0, progress)) : null;
+  if (pct !== null) {
     els.progressWrap.classList.remove("hidden");
-    els.progressFill.style.width = `${Math.min(100, Math.max(0, progress))}%`;
-    els.progressPct.textContent = `${Math.round(progress)}%`;
+    els.progressFill.style.width = `${pct}%`;
+    els.progressPct.textContent = `${Math.round(pct)}%`;
   } else {
     els.progressWrap.classList.add("hidden");
   }
+
+  if (els.liveJobBanner) {
+    if (mode === "busy") {
+      els.liveJobBanner.classList.remove("hidden");
+      els.liveJobMessage.textContent = text;
+      const barPct = pct !== null ? pct : 15;
+      els.liveJobBarFill.style.width = `${barPct}%`;
+      els.liveJobPct.textContent = pct !== null ? `${Math.round(pct)}%` : "...";
+    } else {
+      els.liveJobBanner.classList.add("hidden");
+    }
+  }
+}
+
+function setBusy(isBusy) {
+  state.busy = isBusy;
+  [
+    els.autoProcessBtn,
+    els.translateAllBtn,
+    els.synthesizeAllBtn,
+    els.exportTopBtn,
+    els.exportMainBtn,
+    els.uploadVideoBtn,
+  ].forEach((btn) => {
+    if (btn) btn.disabled = isBusy;
+  });
 }
 
 async function apiFetch(url, options = {}) {
@@ -744,6 +771,12 @@ function renderVideoColorPresets() {
 
 function syncEffectsControls() {
   const fx = state.project.effects;
+  if (els.aspectRatioGrid) {
+    const ar = fx.aspect_ratio || "original";
+    els.aspectRatioGrid.querySelectorAll("[data-aspect]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.aspect === ar);
+    });
+  }
   els.fxBrightnessSlider.value = fx.brightness;
   els.fxBrightnessVal.textContent = Number(fx.brightness).toFixed(2);
   els.fxContrastSlider.value = fx.contrast;
@@ -767,9 +800,17 @@ async function runAutoTranscribeAndTranslate() {
     setStatus(state.lang === "km" ? "សូមជ្រើសរើសវីដេអូជាមុនសិន!" : "Please load a video first!", "error");
     return;
   }
+  if (state.busy) return;
+  setBusy(true);
   await saveCurrentProject();
   try {
-    setStatus(state.lang === "km" ? "កំពុងវិភាគសំឡេង និងបកប្រែ..." : "Transcribing & translating...", "busy", 5);
+    setStatus(
+      state.lang === "km"
+        ? "កំពុងដំណើរការ 1-Click Auto Dub (បំបែកសំឡេង → បកប្រែខ្មែរ → បង្កើតសំឡេង)..."
+        : "Running 1-Click Auto Dub (Transcribe → Translate → Khmer Voices)...",
+      "busy",
+      5
+    );
     const { job_id } = await apiJson("/api/transcribe", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -778,28 +819,39 @@ async function runAutoTranscribeAndTranslate() {
         model_size: els.whisperModelSelect.value,
         source_lang: els.sourceLangSelect.value,
         auto_translate: true,
+        auto_synthesize: true,
       }),
     });
     const result = await pollJob(job_id, (pct, msg) => setStatus(msg, "busy", pct));
-    state.project.lines = result.lines || [];
+    state.project.lines = (result.lines || []).map((l) => {
+      if (l.audio_path) {
+        const fname = l.audio_path.split(/[\\/]/).pop();
+        l.audio_url = withToken(`/api/files/${state.project.project_id}/audio/${fname}`);
+      }
+      return l;
+    });
     state.selectedLineIds.clear();
+    state.linePage = 0;
     renderLines();
     await saveCurrentProject();
     setStatus(
       state.lang === "km"
-        ? `រួចរាល់! រកឃើញ ${state.project.lines.length} បន្ទាត់`
-        : `Done! Found ${state.project.lines.length} dialogue lines`,
+        ? `រួចរាល់! បង្កើតសំឡេងខ្មែរ ${state.project.lines.length} បន្ទាត់ — ចុច ▶ ដើម្បីស្តាប់ ឬ ⬇ ដើម្បីនាំចេញ MP4`
+        : `Done! Dubbed ${state.project.lines.length} lines — press ▶ to preview or Export MP4`,
       "ready"
     );
   } catch (err) {
     setStatus(err.message, "error");
+  } finally {
+    setBusy(false);
   }
 }
 
 async function translateAllLines() {
-  if (!state.project || !state.project.lines.length) return;
+  if (!state.project || !state.project.lines.length || state.busy) return;
+  setBusy(true);
   try {
-    setStatus(state.lang === "km" ? "កំពុងបកប្រែជាភាសាខ្មែរ..." : "Translating to Khmer...", "busy", 40);
+    setStatus(state.lang === "km" ? "កំពុងបកប្រែជាភាសាខ្មែរ..." : "Translating to Khmer...", "busy", 45);
     const res = await apiJson(`/api/translate-batch?source_lang=${encodeURIComponent(els.sourceLangSelect.value)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -807,14 +859,18 @@ async function translateAllLines() {
     });
     state.project.lines = res.lines || state.project.lines;
     renderLines();
+    await saveCurrentProject();
     setStatus(t("readyStatus"), "ready");
   } catch (err) {
     setStatus(err.message, "error");
+  } finally {
+    setBusy(false);
   }
 }
 
 async function generateAllVoices() {
-  if (!state.project || !state.project.lines.length) return;
+  if (!state.project || !state.project.lines.length || state.busy) return;
+  setBusy(true);
   try {
     setStatus(state.lang === "km" ? "កំពុងបង្កើតសំឡេងតួអង្គ..." : "Generating all Khmer voices...", "busy", 5);
     const { job_id } = await apiJson("/api/synthesize-all", {
@@ -829,7 +885,6 @@ async function generateAllVoices() {
     });
     const result = await pollJob(job_id, (pct, msg) => setStatus(msg, "busy", pct));
     if (result.lines) {
-      // Attach audio_url for each synthesized file
       state.project.lines = result.lines.map((l) => {
         if (l.audio_path) {
           const fname = l.audio_path.split(/[\\/]/).pop();
@@ -843,6 +898,8 @@ async function generateAllVoices() {
     setStatus(state.lang === "km" ? "បានបង្កើតសំឡេងរួចរាល់!" : "All Khmer voices ready!", "ready");
   } catch (err) {
     setStatus(err.message, "error");
+  } finally {
+    setBusy(false);
   }
 }
 
@@ -851,6 +908,8 @@ async function exportFinalVideo() {
     setStatus(state.lang === "km" ? "សូមជ្រើសរើសវីដេអូជាមុនសិន!" : "Load a video first!", "error");
     return;
   }
+  if (state.busy) return;
+  setBusy(true);
   await saveCurrentProject();
   els.exportResultBox.classList.add("hidden");
 
@@ -882,6 +941,8 @@ async function exportFinalVideo() {
     setStatus(t("exportReady"), "ready");
   } catch (err) {
     setStatus(err.message, "error");
+  } finally {
+    setBusy(false);
   }
 }
 
@@ -1037,6 +1098,7 @@ function cacheElements() {
     "exportLocalPathText", "downloadExportLink", "revealFolderBtn", "statusIndicator", "statusText",
     "progressWrap", "progressFill", "progressPct", "videoMetaText", "projectsModal",
     "closeProjectsModalBtn", "projectsList", "newProjectModalBtn", "previewAudioPlayer",
+    "liveJobBanner", "liveJobMessage", "liveJobPct", "liveJobBarFill", "aspectRatioGrid",
   ].forEach((id) => {
     els[id] = $(id);
   });
@@ -1292,6 +1354,16 @@ function wireEvents() {
   };
 
   // Video Effects Controls
+  if (els.aspectRatioGrid) {
+    els.aspectRatioGrid.querySelectorAll("[data-aspect]").forEach((btn) => {
+      btn.onclick = () => {
+        state.project.effects.aspect_ratio = btn.dataset.aspect;
+        els.aspectRatioGrid.querySelectorAll("[data-aspect]").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+        });
+      };
+    });
+  }
   els.fxBrightnessSlider.oninput = () => {
     state.project.effects.brightness = parseFloat(els.fxBrightnessSlider.value);
     els.fxBrightnessVal.textContent = state.project.effects.brightness.toFixed(2);

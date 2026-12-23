@@ -1,10 +1,12 @@
-"""FFmpeg video inspection, audio mixing/ducking, logo overlay, effects, and MP4 export."""
+"""FFmpeg video inspection, tree-reduce audio mixing/ducking, aspect ratio framing, logo overlay, Khmer subtitles, and MP4 export."""
 
+from collections import deque
 import json
 import os
 import subprocess
+import threading
 import uuid
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from backend.models import (
     AudioMixConfig,
@@ -14,6 +16,7 @@ from backend.models import (
     VideoEffectsConfig,
 )
 from backend.tts_engine import SAMPLE_RATE
+from backend.whisper_translate import segment_khmer_text
 
 
 def probe_video(video_path: str) -> Dict:
@@ -38,15 +41,17 @@ def probe_video(video_path: str) -> Dict:
 
     v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
     a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if not v_stream:
+        raise RuntimeError("No video stream found in file")
 
     duration = 0.0
     if fmt.get("duration"):
         duration = float(fmt["duration"])
-    elif v_stream and v_stream.get("duration"):
+    elif v_stream.get("duration"):
         duration = float(v_stream["duration"])
 
-    width = int(v_stream.get("width", 1280)) if v_stream else 1280
-    height = int(v_stream.get("height", 720)) if v_stream else 720
+    width = int(v_stream.get("width", 1280))
+    height = int(v_stream.get("height", 720))
 
     return {
         "duration": round(duration, 3),
@@ -57,7 +62,6 @@ def probe_video(video_path: str) -> Dict:
 
 
 def _create_silent_wav(out_wav: str, duration: float) -> None:
-    """Generate silent stereo WAV matching SAMPLE_RATE."""
     dur = max(0.5, duration)
     cmd = [
         "ffmpeg",
@@ -77,12 +81,7 @@ def _create_silent_wav(out_wav: str, duration: float) -> None:
         raise RuntimeError(f"Failed creating silent track: {res.stderr[-300:]}")
 
 
-def _mix_clip_group(
-    clips: List[tuple],
-    duration: float,
-    out_wav: str,
-) -> None:
-    """Mix a small batch of (wav_path, delay_ms) tuples onto a stereo track."""
+def _mix_clip_group(clips: List[tuple], duration: float, out_wav: str) -> None:
     cmd = ["ffmpeg", "-y"]
     filter_parts = []
     mix_labels = []
@@ -124,6 +123,7 @@ def mix_dub_track(
     total_duration: float,
     work_dir: str,
     out_wav: str,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> str:
     """Hierarchically mix all dialogue clips in O(log N) passes for long-movie scalability."""
     valid_lines = [
@@ -139,17 +139,19 @@ def mix_dub_track(
     temp_files: List[str] = []
 
     try:
-        # Level 1: mix raw clips in groups of 20 into intermediate stems
         stems: List[tuple] = []
-        for b_idx in range(0, len(valid_lines), batch_size):
-            batch = valid_lines[b_idx : b_idx + batch_size]
+        total_batches = max(1, (len(valid_lines) + batch_size - 1) // batch_size)
+        for batch_idx, b_start in enumerate(range(0, len(valid_lines), batch_size)):
+            batch = valid_lines[b_start : b_start + batch_size]
             stem_wav = os.path.join(work_dir, f"stem_l1_{uuid.uuid4().hex[:8]}.wav")
             temp_files.append(stem_wav)
             clips = [(l.audio_path, max(0, int(round(l.start * 1000)))) for l in batch]
             _mix_clip_group(clips, total_duration, stem_wav)
             stems.append((stem_wav, 0))
+            if progress_cb:
+                pct = 10 + int(((batch_idx + 1) / total_batches) * 12)
+                progress_cb(pct, f"Mixing dubbed voices ({batch_idx + 1}/{total_batches})...")
 
-        # Level 2+: tree-reduce stems until 1 track remains (plus base silent pad)
         level = 2
         while len(stems) > 1:
             next_stems: List[tuple] = []
@@ -165,7 +167,6 @@ def mix_dub_track(
             stems = next_stems
             level += 1
 
-        # Pad/align final stem with base silent track to exact video duration
         _mix_clip_group([(out_wav, 0), stems[0]], total_duration, out_wav + ".tmp.wav")
         os.replace(out_wav + ".tmp.wav", out_wav)
         return out_wav
@@ -179,7 +180,6 @@ def mix_dub_track(
 
 
 def _format_ass_time(seconds: float) -> str:
-    """Format seconds to H:MM:SS.cc for ASS subtitles."""
     cs_total = max(0, int(round(seconds * 100)))
     h = cs_total // 360000
     m = (cs_total % 360000) // 6000
@@ -189,9 +189,10 @@ def _format_ass_time(seconds: float) -> str:
 
 
 def _sanitize_ass_text(text: str) -> str:
-    """Escape ASS override tags and strip unsafe control characters."""
     cleaned = text.replace("{", "(").replace("}", ")").replace("\r", "")
-    return cleaned.replace("\n", "\\N")
+    # Apply Khmer syllable/word boundary segmentation & clean wrap for subtitles
+    wrapped = segment_khmer_text(cleaned, max_chars_per_line=36)
+    return wrapped.replace("\n", "\\N")
 
 
 def write_ass_subtitles(
@@ -203,7 +204,7 @@ def write_ass_subtitles(
     margin_v: int,
     out_ass: str,
 ) -> str:
-    """Write ASS subtitle file with Khmer font styling and sanitized fields."""
+    """Write ASS subtitle file with Khmer font styling and syllable-segmented wrapping."""
     char_map = {c.id: c for c in characters}
     scaled_font = max(14, int(round(font_size * (height / 720.0))))
     scaled_margin = max(10, int(round(margin_v * (height / 720.0))))
@@ -241,7 +242,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def _overlay_coordinates(position: str, margin: int) -> str:
-    """Return FFmpeg overlay x:y expression for logo placement."""
     m = max(0, int(margin))
     if position == "top-left":
         return f"{m}:{m}"
@@ -252,6 +252,37 @@ def _overlay_coordinates(position: str, margin: int) -> str:
     if position == "bottom-right":
         return f"main_w-overlay_w-{m}:main_h-overlay_h-{m}"
     return "(main_w-overlay_w)/2:(main_h-overlay_h)/2"
+
+
+def _target_dimensions(aspect_ratio: str, src_w: int, src_h: int) -> Tuple[int, int]:
+    if aspect_ratio == "9:16":
+        return (1080, 1920) if max(src_w, src_h) >= 1200 else (720, 1280)
+    if aspect_ratio == "16:9":
+        return (1920, 1080) if max(src_w, src_h) >= 1600 else (1280, 720)
+    if aspect_ratio == "1:1":
+        return (1080, 1080) if max(src_w, src_h) >= 1080 else (720, 720)
+    return (src_w, src_h)
+
+
+def _parse_ffmpeg_time(raw_line: str) -> Optional[float]:
+    if raw_line.startswith("out_time_us="):
+        val = raw_line.split("=", 1)[1].strip()
+        if val.isdigit():
+            return int(val) / 1_000_000.0
+    elif raw_line.startswith("out_time_ms="):
+        val = raw_line.split("=", 1)[1].strip()
+        if val.isdigit():
+            # In FFmpeg -progress, out_time_ms is actually microseconds in many builds
+            return int(val) / 1_000_000.0
+    elif raw_line.startswith("out_time="):
+        ts = raw_line.split("=", 1)[1].strip()
+        parts = ts.split(":")
+        if len(parts) == 3:
+            try:
+                return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+            except ValueError:
+                return None
+    return None
 
 
 def export_dubbed_video(
@@ -265,34 +296,36 @@ def export_dubbed_video(
     audio_mix: AudioMixConfig,
     progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> str:
-    """Render final dubbed MP4 with audio ducking, logo watermark, and video effects."""
+    """Render final dubbed MP4 with audio ducking, 9:16/16:9/1:1 framing, logo watermark, and effects."""
     meta = probe_video(video_path)
     duration = max(0.5, meta["duration"])
-    width = meta["width"]
-    height = meta["height"]
+    src_w = meta["width"]
+    src_h = meta["height"]
     has_audio = meta["has_audio"]
 
+    out_w, out_h = _target_dimensions(effects.aspect_ratio, src_w, src_h)
+
     if progress_cb:
-        progress_cb(10, "Mixing character dialogue audio track...")
+        progress_cb(8, "Mixing character dialogue audio track...")
 
     dub_wav = os.path.join(work_dir, f"dub_track_{uuid.uuid4().hex[:8]}.wav")
     ass_path = os.path.join(work_dir, f"subs_{uuid.uuid4().hex[:8]}.ass")
     temp_artifacts = [dub_wav]
 
     try:
-        mix_dub_track(lines, duration, work_dir, dub_wav)
+        mix_dub_track(lines, duration, work_dir, dub_wav, progress_cb=progress_cb)
 
         if progress_cb:
-            progress_cb(25, "Preparing video effects and watermark...")
+            progress_cb(25, "Preparing video effects and framing...")
 
-        cmd = ["ffmpeg", "-y", "-i", video_path, "-i", dub_wav]
+        cmd = ["ffmpeg", "-y", "-loglevel", "warning", "-i", video_path, "-i", dub_wav]
         has_logo = bool(logo.enabled and logo.path and os.path.exists(logo.path))
         if has_logo:
             cmd.extend(["-i", logo.path])
 
         filter_chains: List[str] = []
 
-        # --- Video Filter Pipeline ---
+        # --- Video Base & Color/FX ---
         v_filters: List[str] = ["format=yuv420p"]
         if effects.flip_horizontal:
             v_filters.append("hflip")
@@ -320,25 +353,41 @@ def export_dubbed_video(
             st_out = max(0.0, duration - effects.fade_out)
             v_filters.append(f"fade=t=out:st={st_out:.2f}:d={effects.fade_out:.2f}")
 
+        filter_chains.append(f"[0:v]{','.join(v_filters)}[vfx]")
+        last_v = "[vfx]"
+
+        # --- Aspect Ratio Reframing (Blurred Cinema Fill for 9:16 / 16:9 / 1:1) ---
+        if effects.aspect_ratio != "original" and (out_w != src_w or out_h != src_h):
+            filter_chains.append(f"{last_v}split=2[ar_bg][ar_fg]")
+            filter_chains.append(
+                f"[ar_bg]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,"
+                f"crop={out_w}:{out_h},boxblur=20:5[ar_bgb]"
+            )
+            filter_chains.append(
+                f"[ar_fg]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[ar_fgf]"
+            )
+            filter_chains.append("[ar_bgb][ar_fgf]overlay=(W-w)/2:(H-h)/2[var]")
+            last_v = "[var]"
+
+        # --- Burned-in Khmer Subtitles ---
         if effects.burn_subtitles and any((l.khmer_text or l.original_text).strip() for l in lines):
             write_ass_subtitles(
                 lines,
                 characters,
-                width,
-                height,
+                out_w,
+                out_h,
                 effects.subtitle_font_size,
                 effects.subtitle_margin_v,
                 ass_path,
             )
             temp_artifacts.append(ass_path)
             escaped_ass = ass_path.replace("\\", "/").replace(":", "\\:")
-            v_filters.append(f"ass='{escaped_ass}'")
+            filter_chains.append(f"{last_v}ass='{escaped_ass}'[vsub]")
+            last_v = "[vsub]"
 
-        filter_chains.append(f"[0:v]{','.join(v_filters)}[vbase]")
-        last_v = "[vbase]"
-
+        # --- Logo Overlay ---
         if has_logo:
-            logo_w = max(24, int(round(width * (max(3.0, min(60.0, logo.scale_percent)) / 100.0))))
+            logo_w = max(24, int(round(out_w * (max(3.0, min(60.0, logo.scale_percent)) / 100.0))))
             op = max(0.05, min(1.0, logo.opacity))
             xy = _overlay_coordinates(logo.position, logo.margin_px)
             filter_chains.append(
@@ -385,9 +434,9 @@ def export_dubbed_video(
             "-c:v",
             "libx264",
             "-preset",
-            "fast",
+            "veryfast",
             "-crf",
-            "20",
+            "21",
             "-pix_fmt",
             "yuv420p",
             "-c:a",
@@ -403,7 +452,7 @@ def export_dubbed_video(
         ])
 
         if progress_cb:
-            progress_cb(30, "Rendering video with FFmpeg...")
+            progress_cb(28, "Rendering video with FFmpeg (0%)...")
 
         proc = subprocess.Popen(
             cmd,
@@ -413,23 +462,34 @@ def export_dubbed_video(
             bufsize=1,
         )
 
+        # Drain stderr concurrently so OS pipe buffer never deadlocks on long videos!
+        stderr_lines: deque = deque(maxlen=80)
+
+        def _drain_stderr():
+            if proc.stderr:
+                for err_line in proc.stderr:
+                    stderr_lines.append(err_line.rstrip())
+
+        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        err_thread.start()
+
+        last_pct = 28
         if proc.stdout:
             for raw_line in proc.stdout:
                 line = raw_line.strip()
-                if line.startswith("out_time_us="):
-                    try:
-                        us = int(line.split("=", 1)[1])
-                        sec = us / 1_000_000.0
-                        pct = 30 + int(min(68, (sec / duration) * 68))
+                sec = _parse_ffmpeg_time(line)
+                if sec is not None and sec > 0:
+                    render_ratio = min(0.99, sec / duration)
+                    pct = 28 + int(render_ratio * 71)
+                    if pct > last_pct:
+                        last_pct = pct
                         if progress_cb:
-                            progress_cb(pct, f"Rendering video ({int(min(99, (sec/duration)*100))}%)...")
-                    except ValueError:
-                        pass
+                            progress_cb(pct, f"Rendering video ({int(render_ratio * 100)}%)...")
 
-        stderr_text = proc.stderr.read() if proc.stderr else ""
         ret = proc.wait()
+        err_thread.join(timeout=2)
         if ret != 0:
-            raise RuntimeError(f"FFmpeg export failed: {stderr_text[-600:]}")
+            raise RuntimeError(f"FFmpeg export failed: {' | '.join(stderr_lines)[-600:]}")
 
         if progress_cb:
             progress_cb(100, "Export complete!")

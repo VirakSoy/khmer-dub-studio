@@ -43,6 +43,7 @@ class LogoConfig(BaseModel):
 
 class VideoEffectsConfig(BaseModel):
     preset: str = Field("none", max_length=40)
+    aspect_ratio: Literal["original", "9:16", "16:9", "1:1"] = "original"
     brightness: float = Field(0.0, ge=-0.4, le=0.4)
     contrast: float = Field(1.0, ge=0.5, le=1.8)
     saturation: float = Field(1.0, ge=0.0, le=2.0)
@@ -83,6 +84,7 @@ class TranscribeRequest(BaseModel):
     model_size: Literal["tiny", "base", "small", "medium"] = "base"
     source_lang: str = Field("auto", max_length=16)
     auto_translate: bool = True
+    auto_synthesize: bool = False
 
 
 class TranslateRequest(BaseModel):

@@ -492,11 +492,13 @@ async def start_transcribe(req: TranscribeRequest):
     pj = pdir / "project.json"
     video_path = None
     characters = _default_characters()
+    auto_fit_timing = True
     if pj.exists():
         data = json.loads(pj.read_text(encoding="utf-8"))
         video_path = _assert_inside_dir(data.get("video_path"), pdir)
         if data.get("characters"):
             characters = [Character(**c) for c in data["characters"]]
+        auto_fit_timing = bool(data.get("audio_mix", {}).get("auto_fit_timing", True))
 
     if not video_path or not os.path.exists(video_path):
         matches = list(pdir.glob("source_video.*"))
@@ -506,7 +508,7 @@ async def start_transcribe(req: TranscribeRequest):
             raise HTTPException(status_code=400, detail="Please load a video first")
 
     job_id = f"job_{uuid.uuid4().hex[:10]}"
-    _set_job(job_id, "running", 5, "Queued for transcription...")
+    _set_job(job_id, "running", 4, "Queued for processing...")
 
     async def _worker():
         async with HEAVY_JOB_SEM:
@@ -525,12 +527,21 @@ async def start_transcribe(req: TranscribeRequest):
                 )
 
                 if req.auto_translate and lines:
-                    _set_job(job_id, "running", 78, "Translating dialogue into Khmer...")
+                    _set_job(job_id, "running", 73, "Translating dialogue into Khmer...")
                     orig_texts = [l.original_text for l in lines]
+
+                    def _tr_cb(done_n: int, total_n: int):
+                        base_pct = 73
+                        span = 12 if req.auto_synthesize else 24
+                        pct = base_pct + int((done_n / max(1, total_n)) * span)
+                        _set_job(job_id, "running", pct, f"Translating to Khmer ({done_n}/{total_n})...")
+
                     km_texts = await asyncio.to_thread(
                         translate_texts_to_khmer,
                         orig_texts,
                         detected_lang if req.source_lang == "auto" else req.source_lang,
+                        "resilient_khmer",
+                        _tr_cb,
                     )
                     for l, km in zip(lines, km_texts):
                         l.khmer_text = km
@@ -538,11 +549,56 @@ async def start_transcribe(req: TranscribeRequest):
                 if len(characters) > 1 and lines:
                     lines = auto_assign_speakers(lines, characters)
 
+                if req.auto_synthesize and lines:
+                    _set_job(job_id, "running", 86, "Generating Khmer character voices...")
+                    char_map = {c.id: c for c in characters}
+                    default_char = characters[0] if characters else _default_characters()[0]
+                    cache_dir = str(pdir / "audio" / "cache")
+                    sem = asyncio.Semaphore(2)
+                    total_l = max(1, len(lines))
+                    done_l = 0
+
+                    async def _synth_line(line: DialogueLine):
+                        nonlocal done_l
+                        txt = (line.khmer_text or line.original_text or "").strip()
+                        if not txt:
+                            done_l += 1
+                            return
+                        ch = char_map.get(line.character_id, default_char)
+                        out_wav = pdir / "audio" / f"{line.id}_{uuid.uuid4().hex[:6]}.wav"
+                        slot_dur = max(0.4, line.end - line.start)
+                        async with sem:
+                            try:
+                                _, dur = await synthesize_khmer_clip(
+                                    text=txt,
+                                    output_wav=str(out_wav),
+                                    base_voice=ch.base_voice,
+                                    pitch=ch.pitch,
+                                    speed=ch.speed,
+                                    volume=ch.volume,
+                                    effect=ch.effect,
+                                    target_max_duration=slot_dur,
+                                    auto_fit_timing=auto_fit_timing,
+                                    provider_id=ch.tts_provider,
+                                    cache_dir=cache_dir,
+                                )
+                                line.audio_path = str(out_wav)
+                                line.audio_duration = round(dur, 2)
+                                line.status = "ready"
+                            except Exception:
+                                line.status = "error"
+                            finally:
+                                done_l += 1
+                                pct = 86 + int((done_l / total_l) * 13)
+                                _set_job(job_id, "running", pct, f"Generating Khmer voices ({done_l}/{total_l})...")
+
+                    await asyncio.gather(*[_synth_line(l) for l in lines])
+
                 _set_job(
                     job_id,
                     "done",
                     100,
-                    f"Detected {len(lines)} lines ({detected_lang})",
+                    f"Ready! {len(lines)} lines ({detected_lang})",
                     {"lines": [l.model_dump() for l in lines], "detected_lang": detected_lang},
                 )
             except Exception as exc:

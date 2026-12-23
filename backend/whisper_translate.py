@@ -1,6 +1,7 @@
-"""Whisper auto-transcription, resilient Khmer translation, and SRT/VTT helpers."""
+"""Whisper auto-transcription, resilient Khmer translation, Khmer word segmentation, and SRT/VTT helpers."""
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import re
 import subprocess
@@ -13,9 +14,67 @@ from deep_translator import GoogleTranslator, MyMemoryTranslator
 from backend.models import Character, DialogueLine
 from backend.providers import BaseASRProvider, BaseTranslatorProvider, registry
 
-# Bounded LRU cache (at most 2 Whisper models in RAM at a time)
 _WHISPER_MODEL_CACHE: "OrderedDict[str, object]" = OrderedDict()
 MAX_CACHED_MODELS = 2
+
+# Khmer Unicode clusters: base consonant/independent vowel (+ optional coeng+consonant subscripts + vowels/signs)
+_KHMER_SYLLABLE_RE = re.compile(
+    r"[\u1780-\u17B3]"
+    r"(?:\u17D2[\u1780-\u17B3])*"
+    r"[\u17B6-\u17D1\u17D3\u17DD]*"
+)
+
+
+def segment_khmer_text(text: str, max_chars_per_line: int = 38) -> str:
+    """Insert zero-width spaces at Khmer syllable boundaries and wrap lines cleanly for subtitles."""
+    if not text:
+        return ""
+
+    # Insert ZWSP between adjacent Khmer syllable clusters when not already separated
+    def _seg_token(tok: str) -> str:
+        if not any("\u1780" <= ch <= "\u17FF" for ch in tok):
+            return tok
+        parts: List[str] = []
+        pos = 0
+        for m in _KHMER_SYLLABLE_RE.finditer(tok):
+            if m.start() > pos:
+                parts.append(tok[pos : m.start()])
+            parts.append(m.group(0))
+            pos = m.end()
+        if pos < len(tok):
+            parts.append(tok[pos:])
+        # Join Khmer clusters with ZWSP so libass / CSS can break at cluster boundaries, never mid-coeng
+        out = []
+        for i, p in enumerate(parts):
+            out.append(p)
+            if i + 1 < len(parts):
+                cur_km = bool(p and "\u1780" <= p[-1] <= "\u17FF")
+                nxt_km = bool(parts[i + 1] and "\u1780" <= parts[i + 1][0] <= "\u17FF")
+                if cur_km and nxt_km:
+                    out.append("\u200b")
+        return "".join(out)
+
+    segmented_words = [_seg_token(w) for w in text.split(" ")]
+    segmented = " ".join(segmented_words)
+
+    if max_chars_per_line <= 0 or len(segmented.replace("\u200b", "")) <= max_chars_per_line:
+        return segmented
+
+    # Wrap cleanly at spaces or ZWSP boundaries
+    lines: List[str] = []
+    cur = ""
+    tokens = re.split(r"([ \u200b])", segmented)
+    for tk in tokens:
+        visible_cur = len(cur.replace("\u200b", ""))
+        visible_tk = len(tk.replace("\u200b", ""))
+        if cur and visible_cur + visible_tk > max_chars_per_line and tk not in (" ", "\u200b"):
+            lines.append(cur.strip(" \u200b"))
+            cur = tk
+        else:
+            cur += tk
+    if cur.strip(" \u200b"):
+        lines.append(cur.strip(" \u200b"))
+    return "\n".join(lines) if lines else segmented
 
 
 def _get_whisper_model(model_size: str):
@@ -41,7 +100,7 @@ def _get_whisper_model(model_size: str):
 
 
 class FasterWhisperProvider(BaseASRProvider):
-    """Local faster-whisper speech-to-text provider."""
+    """Local faster-whisper speech-to-text provider with anti-hallucination settings."""
 
     provider_id = "faster_whisper"
 
@@ -50,36 +109,63 @@ class FasterWhisperProvider(BaseASRProvider):
         audio_wav_path: str,
         model_size: str = "base",
         source_lang: str = "auto",
+        progress_cb: Optional[Callable[[int, str], None]] = None,
     ) -> Tuple[List[Dict], str]:
         import wave
         import numpy as np
 
         with wave.open(audio_wav_path, "rb") as wf:
-            frames = wf.readframes(wf.getnframes())
+            n_frames = wf.getnframes()
+            sr = wf.getframerate() or 16000
+            total_dur = max(1.0, n_frames / float(sr))
+            frames = wf.readframes(n_frames)
             audio_np = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
 
         model = _get_whisper_model(model_size)
         lang_arg = None if source_lang in ("auto", "", None) else source_lang
+
         segments, info = model.transcribe(
             audio_np,
             language=lang_arg,
+            condition_on_previous_text=False,
+            no_speech_threshold=0.6,
+            log_prob_threshold=-1.0,
+            compression_ratio_threshold=2.2,
             vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 350},
+            vad_parameters={"min_silence_duration_ms": 450, "speech_pad_ms": 200},
         )
+
         items: List[Dict] = []
-        for seg in segments:
+        last_text = ""
+        repeat_count = 0
+
+        for idx, seg in enumerate(segments):
             txt = (seg.text or "").strip()
             if not txt:
                 continue
+            # Guard against rare hallucinated loops
+            if txt == last_text:
+                repeat_count += 1
+                if repeat_count >= 2:
+                    continue
+            else:
+                repeat_count = 0
+                last_text = txt
+
             start = max(0.0, round(float(seg.start), 2))
             end = max(start + 0.4, round(float(seg.end), 2))
             items.append({"start": start, "end": end, "text": txt})
+
+            if progress_cb:
+                pct = 28 + int(min(44, (end / total_dur) * 44))
+                progress_cb(pct, f"Transcribing dialogue ({len(items)} lines)...")
+
         detected = getattr(info, "language", None) or (lang_arg or "en")
         return items, detected
 
 
 class ResilientKhmerTranslator(BaseTranslatorProvider):
-    """Batch translator with GTX primary endpoint, retry/backoff, and multi-provider fallback."""
+    """Parallel per-line translator with GTX primary endpoint and multi-provider fallback."""
 
     provider_id = "resilient_khmer"
 
@@ -94,7 +180,7 @@ class ResilientKhmerTranslator(BaseTranslatorProvider):
             f"?client=gtx&sl={urllib.parse.quote(sl)}&tl={urllib.parse.quote(tgt)}"
             f"&dt=t&q={urllib.parse.quote(text)}"
         )
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 req = urllib.request.Request(
                     url,
@@ -103,77 +189,75 @@ class ResilientKhmerTranslator(BaseTranslatorProvider):
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
                 if isinstance(payload, list) and payload and isinstance(payload[0], list):
-                    translated = "".join(seg[0] for seg in payload[0] if seg and seg[0])
+                    translated = "".join(seg[0] for seg in payload[0] if seg and seg[0]).strip()
                     if translated:
                         return translated
             except Exception:
                 time.sleep(0.5 * (attempt + 1))
         return None
 
-    def _translate_google_with_retry(self, text: str, src: str, tgt: str) -> Optional[str]:
-        gtx = self._translate_gtx(text, src, tgt)
-        if gtx:
+    def _translate_single(self, text: str, src: str, tgt: str) -> str:
+        clean = (text or "").strip()
+        if not clean:
+            return ""
+        # Already Khmer? keep as-is
+        if tgt == "km" and any("\u1780" <= ch <= "\u17FF" for ch in clean):
+            return clean
+
+        gtx = self._translate_gtx(clean, src, tgt)
+        if gtx and (tgt != "km" or any("\u1780" <= ch <= "\u17FF" for ch in gtx)):
             return gtx
+
+        # Retry with deep-translator GoogleTranslator
         for attempt in range(2):
             try:
-                res = GoogleTranslator(source=src, target=tgt).translate(text)
-                if res:
-                    return res
+                res = GoogleTranslator(source=src, target=tgt).translate(clean)
+                if res and (tgt != "km" or any("\u1780" <= ch <= "\u17FF" for ch in res)):
+                    return res.strip()
             except Exception:
-                time.sleep(0.8 * (attempt + 1))
-        return None
+                time.sleep(0.6 * (attempt + 1))
 
-    def _translate_mymemory(self, text: str, src: str, tgt: str) -> Optional[str]:
+        # Final fallback: MyMemory
         try:
-            mm_src = "en-US" if src in ("auto", "en") else src
-            res = MyMemoryTranslator(source=mm_src, target="km-KH" if tgt == "km" else tgt).translate(text)
+            mm_src = "en-US" if src in ("auto", "en") else ("zh-CN" if src == "zh" else src)
+            res = MyMemoryTranslator(source=mm_src, target="km-KH" if tgt == "km" else tgt).translate(clean)
             if res:
-                return res
+                return res.strip()
         except Exception:
             pass
-        return None
+
+        return gtx or clean
 
     def translate_batch(
         self,
         texts: List[str],
         source_lang: str = "auto",
         target_lang: str = "km",
+        progress_cb: Optional[Callable[[int, int], None]] = None,
     ) -> List[str]:
         if not texts:
             return []
 
         src = "auto" if not source_lang or source_lang == "auto" else source_lang
         results: List[str] = [""] * len(texts)
-        sep = "\n###SPLIT_LINE###\n"
-        batch_size = 15
+        total = len(texts)
+        done = 0
 
-        for start_idx in range(0, len(texts), batch_size):
-            chunk = [t.strip() if t else "" for t in texts[start_idx : start_idx + batch_size]]
-            non_empty_indices = [i for i, t in enumerate(chunk) if t]
-            if not non_empty_indices:
-                continue
-
-            joined = sep.join(chunk[i] for i in non_empty_indices)
-            translated_parts: Optional[List[str]] = None
-
-            res = self._translate_google_with_retry(joined, src, target_lang)
-            if res:
-                parts = [p.strip() for p in re.split(r"\s*###\s*SPLIT_LINE\s*###\s*", res)]
-                if len(parts) == len(non_empty_indices):
-                    translated_parts = parts
-
-            if translated_parts is not None:
-                for idx_pos, translated in zip(non_empty_indices, translated_parts):
-                    results[start_idx + idx_pos] = translated
-            else:
-                for idx_pos in non_empty_indices:
-                    single = chunk[idx_pos]
-                    out = (
-                        self._translate_google_with_retry(single, src, target_lang)
-                        or self._translate_mymemory(single, src, target_lang)
-                        or single
-                    )
-                    results[start_idx + idx_pos] = out
+        # Parallel per-line translation avoids delimiter corruption across all languages
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            future_map = {
+                pool.submit(self._translate_single, txt, src, target_lang): idx
+                for idx, txt in enumerate(texts)
+            }
+            for fut in as_completed(future_map):
+                idx = future_map[fut]
+                try:
+                    results[idx] = fut.result()
+                except Exception:
+                    results[idx] = texts[idx]
+                done += 1
+                if progress_cb and (done % 3 == 0 or done == total):
+                    progress_cb(done, total)
 
         return results
 
@@ -222,10 +306,18 @@ def transcribe_video_to_lines(
     try:
         extract_audio_16k(video_path, tmp_wav)
         if progress_cb:
-            progress_cb(30, f"Transcribing dialogue ({model_size})...")
+            progress_cb(25, f"Loading Whisper ({model_size})...")
 
         asr = registry.get_asr(asr_provider_id)
-        raw_items, detected_lang = asr.transcribe(tmp_wav, model_size=model_size, source_lang=source_lang)
+        if isinstance(asr, FasterWhisperProvider):
+            raw_items, detected_lang = asr.transcribe(
+                tmp_wav,
+                model_size=model_size,
+                source_lang=source_lang,
+                progress_cb=progress_cb,
+            )
+        else:
+            raw_items, detected_lang = asr.transcribe(tmp_wav, model_size=model_size, source_lang=source_lang)
 
         lines = [
             DialogueLine(
@@ -240,7 +332,7 @@ def transcribe_video_to_lines(
             for item in raw_items
         ]
         if progress_cb:
-            progress_cb(70, f"Transcribed {len(lines)} lines...")
+            progress_cb(72, f"Transcribed {len(lines)} lines ({detected_lang})...")
         return lines, detected_lang
     finally:
         if os.path.exists(tmp_wav):
@@ -254,9 +346,17 @@ def translate_texts_to_khmer(
     texts: List[str],
     source_lang: str = "auto",
     translator_provider_id: str = "resilient_khmer",
+    progress_cb: Optional[Callable[[int, int], None]] = None,
 ) -> List[str]:
     """Translate dialogue lines into Khmer using registered translator provider."""
     translator = registry.get_translator(translator_provider_id)
+    if isinstance(translator, ResilientKhmerTranslator):
+        return translator.translate_batch(
+            texts,
+            source_lang=source_lang,
+            target_lang="km",
+            progress_cb=progress_cb,
+        )
     return translator.translate_batch(texts, source_lang=source_lang, target_lang="km")
 
 
