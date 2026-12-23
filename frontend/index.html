@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="km">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KhmerDub Studio — កម្មវិធីបញ្ចូលសំឡេងភាពយន្តខ្មែរ</title>
+  <meta name="description" content="Desktop Khmer movie dubbing studio with character voices, auto-transcription, translation, logo watermark, and video effects." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23e5a93b'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='700' font-size='14' fill='%23111317'%3EKD%3C/text%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+Khmer:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css?v=3" />
+</head>
+<body>
+  <div id="app" class="studio-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">KD</div>
+          <div class="brand-text">
+            <h1 class="brand-title">KhmerDub Studio</h1>
+            <span class="brand-sub" data-i18n="brandSub">កម្មវិធីបញ្ចូលសំឡេងភាពយន្តខ្មែរ</span>
+          </div>
+        </div>
+
+        <div class="project-bar">
+          <input id="projectNameInput" class="project-name-input" type="text" value="រឿងថ្មី - Khmer Dub" aria-label="Project name" />
+          <button id="saveProjectBtn" class="btn btn-ghost btn-sm" data-i18n="saveProject">រក្សាទុក</button>
+          <button id="projectsModalBtn" class="btn btn-ghost btn-sm" data-i18n="openProject">បើកគម្រោង</button>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="uploadVideoBtn" class="btn btn-secondary">
+          <span class="icon">🎬</span>
+          <span data-i18n="loadVideo">ជ្រើសរើសវីដេអូ</span>
+        </button>
+        <input id="videoFileInput" type="file" accept="video/*" hidden />
+
+        <div class="auto-pipeline-group">
+          <select id="whisperModelSelect" class="select-compact" title="Whisper Model">
+            <option value="tiny">Whisper Tiny (Fast)</option>
+            <option value="base" selected>Whisper Base (Balanced)</option>
+            <option value="small">Whisper Small (Accurate)</option>
+          </select>
+          <select id="sourceLangSelect" class="select-compact" title="Source Audio Language">
+            <option value="auto" data-i18n="langAuto">ស្វ័យប្រវត្តិ (Auto)</option>
+            <option value="en">English</option>
+            <option value="zh">Chinese (中文)</option>
+            <option value="th">Thai (ไทย)</option>
+            <option value="ko">Korean (한국어)</option>
+            <option value="ja">Japanese (日本語)</option>
+            <option value="vi">Vietnamese (Tiếng Việt)</option>
+          </select>
+          <button id="autoProcessBtn" class="btn btn-primary" data-i18n="autoProcess">
+            ⚡ បង្កើតអត្ថបទ &amp; បកប្រែស្វ័យប្រវត្តិ
+          </button>
+        </div>
+
+        <button id="exportTopBtn" class="btn btn-emerald" data-i18n="exportVideo">
+          ⬇ នាំចេញវីដេអូ MP4
+        </button>
+
+        <div class="lang-toggle" role="group" aria-label="Interface Language">
+          <button id="langKmBtn" class="lang-btn active">ខ្មែរ</button>
+          <button id="langEnBtn" class="lang-btn">EN</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main 3-Pane Studio -->
+    <main class="workspace">
+      <!-- Left Pane: Characters & Voices -->
+      <aside class="pane pane-left">
+        <div class="pane-header">
+          <h2 data-i18n="charactersTitle">តួអង្គ និងសំឡេង</h2>
+          <button id="addCharacterBtn" class="btn btn-sm btn-secondary" data-i18n="addCharacter">+ បន្ថែមតួអង្គ</button>
+        </div>
+
+        <div id="characterList" class="character-list"></div>
+
+        <!-- Selected Character Editor -->
+        <section id="characterEditor" class="char-editor">
+          <div class="section-label" data-i18n="editCharacterVoice">កែសម្រួលសំឡេងតួអង្គ</div>
+
+          <div class="field-row">
+            <label data-i18n="charName">ឈ្មោះតួអង្គ</label>
+            <input id="charNameInput" type="text" />
+          </div>
+
+          <div class="field-row">
+            <label data-i18n="voicePreset">ប្រភេទសំឡេង (Preset)</label>
+            <select id="charPresetSelect"></select>
+          </div>
+
+          <div class="field-row">
+            <label data-i18n="baseVoice">សំឡេងគោល AI ខ្មែរ</label>
+            <select id="charBaseVoiceSelect"></select>
+          </div>
+
+          <div class="slider-grid">
+            <div class="field-row">
+              <div class="label-split">
+                <label data-i18n="pitch">កម្រិតសំឡេង (Pitch)</label>
+                <span id="charPitchVal" class="mono-val">0</span>
+              </div>
+              <input id="charPitchSlider" type="range" min="-8" max="8" step="0.5" value="0" />
+            </div>
+
+            <div class="field-row">
+              <div class="label-split">
+                <label data-i18n="speed">ល្បឿន (Speed)</label>
+                <span id="charSpeedVal" class="mono-val">1.00x</span>
+              </div>
+              <input id="charSpeedSlider" type="range" min="0.7" max="1.5" step="0.02" value="1.0" />
+            </div>
+
+            <div class="field-row">
+              <div class="label-split">
+                <label data-i18n="volume">កម្រិតឮ (Volume)</label>
+                <span id="charVolumeVal" class="mono-val">100%</span>
+              </div>
+              <input id="charVolumeSlider" type="range" min="0.2" max="1.8" step="0.05" value="1.0" />
+            </div>
+          </div>
+
+          <div class="field-row">
+            <label data-i18n="audioEffect">Effect សំឡេង</label>
+            <select id="charEffectSelect"></select>
+          </div>
+
+          <div class="char-editor-actions">
+            <button id="previewCharVoiceBtn" class="btn btn-secondary btn-full" data-i18n="testVoice">
+              🔊 សាកល្បងសំឡេង
+            </button>
+            <button id="bulkAssignCharBtn" class="btn btn-ghost btn-full" data-i18n="bulkAssignSelected">
+              ដាក់ឱ្យបន្ទាត់ដែលបានធីក
+            </button>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Center Pane: Video Monitor + Dialogue Script Timeline -->
+      <section class="pane pane-center">
+        <!-- Video Preview Stage -->
+        <div class="video-stage-wrap">
+          <div class="video-stage" id="videoStage">
+            <video id="videoPlayer" preload="metadata"></video>
+            <div id="videoPlaceholder" class="video-placeholder">
+              <div class="placeholder-icon">🎞️</div>
+              <h3 data-i18n="dropVideoTitle">ទាញ ឬ ជ្រើសរើសវីដេអូភាពយន្តនៅទីនេះ</h3>
+              <p data-i18n="dropVideoHint">គាំទ្រ MP4, MKV, MOV, AVI — រួចចុច "បង្កើតអត្ថបទ &amp; បកប្រែស្វ័យប្រវត្តិ"</p>
+              <button id="placeholderUploadBtn" class="btn btn-primary" data-i18n="chooseVideoBtn">
+                ជ្រើសរើសឯកសារវីដេអូ
+              </button>
+            </div>
+
+            <!-- Live Logo Watermark Preview -->
+            <img id="logoOverlayPreview" class="logo-overlay-preview hidden" alt="Logo preview" />
+
+            <!-- Live Vignette Overlay Preview -->
+            <div id="vignettePreview" class="vignette-preview hidden"></div>
+
+            <!-- Live Khmer Subtitle Overlay Preview -->
+            <div id="subtitleOverlayPreview" class="subtitle-overlay-preview hidden"></div>
+          </div>
+
+          <div class="transport-bar">
+            <div class="transport-left">
+              <button id="playPauseBtn" class="btn btn-secondary btn-sm">▶ <span data-i18n="play">ចាក់</span></button>
+              <span id="timecodeDisplay" class="timecode">00:00.0 / 00:00.0</span>
+            </div>
+            <div class="transport-center">
+              <input id="seekBar" class="seek-bar" type="range" min="0" max="100" step="0.05" value="0" />
+            </div>
+            <div class="transport-right">
+              <label class="toggle-chip" title="Preview dubbed Khmer voices while playing video">
+                <input id="previewDubAudioToggle" type="checkbox" checked />
+                <span data-i18n="previewDubToggle">ស្តាប់សំឡេងខ្មែរពេលចាក់</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Dialogue Timeline / Cue Sheet -->
+        <div class="timeline-section">
+          <div class="timeline-toolbar">
+            <div class="toolbar-group">
+              <button id="addLineBtn" class="btn btn-sm btn-secondary" data-i18n="addLine">+ បន្ថែមបន្ទាត់</button>
+              <button id="importSrtBtn" class="btn btn-sm btn-ghost" data-i18n="importSrt">នាំចូល SRT/VTT</button>
+              <input id="srtFileInput" type="file" accept=".srt,.vtt" hidden />
+              <button id="exportSrtBtn" class="btn btn-sm btn-ghost" data-i18n="exportSrt">ទាញយក SRT</button>
+            </div>
+
+            <div class="toolbar-group">
+              <button id="autoAssignSpeakersBtn" class="btn btn-sm btn-ghost" data-i18n="autoAssignSpeakers">
+                🎭 បែងចែកតួអង្គស្វ័យប្រវត្តិ
+              </button>
+              <button id="translateAllBtn" class="btn btn-sm btn-secondary" data-i18n="translateAll">
+                🌐 បកប្រែជាខ្មែរទាំងអស់
+              </button>
+              <button id="synthesizeAllBtn" class="btn btn-sm btn-primary" data-i18n="generateAllVoices">
+                🎙 បង្កើតសំឡេងទាំងអស់
+              </button>
+            </div>
+          </div>
+
+          <!-- Quick Find & Replace Bar -->
+          <div class="find-replace-bar">
+            <label class="select-all-wrap">
+              <input id="selectAllLinesChk" type="checkbox" />
+              <span data-i18n="selectAll">ទាំងអស់</span>
+            </label>
+            <input id="findInput" type="text" class="mini-input" placeholder="ស្វែងរកពាក្យ..." data-i18n-placeholder="findPlaceholder" />
+            <input id="replaceInput" type="text" class="mini-input" placeholder="ជំនួសដោយ..." data-i18n-placeholder="replacePlaceholder" />
+            <button id="replaceAllBtn" class="btn btn-sm btn-ghost" data-i18n="replaceAll">ជំនួស</button>
+            <span id="lineCountBadge" class="line-count-badge">0 lines</span>
+          </div>
+
+          <div id="linesContainer" class="lines-container"></div>
+        </div>
+      </section>
+
+      <!-- Right Pane: Logo, Video Effects, Audio Mix & Export -->
+      <aside class="pane pane-right">
+        <div class="inspector-tabs" role="tablist">
+          <button class="tab-btn active" data-tab="logo" data-i18n="tabLogo">Logo</button>
+          <button class="tab-btn" data-tab="effects" data-i18n="tabEffects">Effect វីដេអូ</button>
+          <button class="tab-btn" data-tab="export" data-i18n="tabExport">សំឡេង &amp; Export</button>
+        </div>
+
+        <!-- Tab 1: Logo / Watermark -->
+        <div class="tab-panel active" id="tab-logo">
+          <div class="panel-card">
+            <label class="switch-row">
+              <span data-i18n="enableLogo">បង្ហាញ Logo លើវីដេអូ</span>
+              <input id="logoEnabledToggle" type="checkbox" />
+            </label>
+
+            <button id="uploadLogoBtn" class="btn btn-secondary btn-full" data-i18n="uploadLogo">
+              🖼 ជ្រើសរើសរូប Logo (PNG/SVG)
+            </button>
+            <input id="logoFileInput" type="file" accept="image/*" hidden />
+            <div id="logoFileName" class="hint-text">No logo selected</div>
+          </div>
+
+          <div class="panel-card">
+            <div class="section-label" data-i18n="logoPosition">ទីតាំង Logo</div>
+            <div class="pos-grid" id="logoPosGrid">
+              <button class="pos-btn" data-pos="top-left">↖ <span data-i18n="posTL">លើឆ្វេង</span></button>
+              <button class="pos-btn active" data-pos="top-right">↗ <span data-i18n="posTR">លើស្តាំ</span></button>
+              <button class="pos-btn" data-pos="bottom-left">↙ <span data-i18n="posBL">ក្រោមឆ្វេង</span></button>
+              <button class="pos-btn" data-pos="bottom-right">↘ <span data-i18n="posBR">ក្រោមស្តាំ</span></button>
+              <button class="pos-btn pos-center" data-pos="center">⌖ <span data-i18n="posCenter">កណ្តាល</span></button>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="field-row">
+              <div class="label-split">
+                <label data-i18n="logoSize">ទំហំ Logo</label>
+                <span id="logoSizeVal" class="mono-val">14%</span>
+              </div>
+              <input id="logoSizeSlider" type="range" min="4" max="45" step="1" value="14" />
+            </div>
+
+            <div class="field-row">
+              <div class="label-split">
+                <label data-i18n="logoOpacity">ភាពច្បាស់ (Opacity)</label>
+                <span id="logoOpacityVal" class="mono-val">85%</span>
+              </div>
+              <input id="logoOpacitySlider" type="range" min="0.1" max="1" step="0.05" value="0.85" />
+            </div>
+
+            <div class="field-row">
+              <div class="label-split">
+                <label data-i18n="logoMargin">គម្លាតពីគែម (px)</label>
+                <span id="logoMarginVal" class="mono-val">24px</span>
+              </div>
+              <input id="logoMarginSlider" type="range" min="0" max="100" step="2" value="24" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Video Effects & Subtitles -->
+        <div class="tab-panel" id="tab-effects">
+          <div class="panel-card">
+            <div class="section-label" data-i18n="colorPresets">ពណ៌ភាពយន្ត (Color Presets)</div>
+            <div id="videoPresetGrid" class="preset-chips"></div>
+          </div>
+
+          <div class="panel-card">
+            <div class="field-row">
+              <div class="label-split">
+                <label data-i18n="brightness">ពន្លឺ (Brightness)</label>
+                <span id="fxBrightnessVal" class="mono-val">0.00</span>
+              </div>
+              <input id="fxBrightnessSlider" type="range" min="-0.3" max="0.3" step="0.02" value="0" />
+            </div>
+
+            <div class="field-row">
+              <div class="label-split">
+                <label data-i18n="contrast">កម្រិត Contrast</label>
+                <span id="fxContrastVal" class="mono-val">1.00</span>
+              </div>
+              <input id="fxContrastSlider" type="range" min="0.6" max="1.6" step="0.02" value="1.0" />
+            </div>
+
+            <div class="field-row">
+              <div class="label-split">
+                <label data-i18n="saturation">កម្រិតពណ៌ (Saturation)</label>
+                <span id="fxSaturationVal" class="mono-val">1.00</span>
+              </div>
+              <input id="fxSaturationSlider" type="range" min="0" max="1.8" step="0.05" value="1.0" />
+            </div>
+
+            <div class="field-row">
+              <div class="label-split">
+                <label data-i18n="warmth">ភាពកក់ក្តៅ (Warm / Cool)</label>
+                <span id="fxWarmthVal" class="mono-val">0.00</span>
+              </div>
+              <input id="fxWarmthSlider" type="range" min="-0.3" max="0.3" step="0.02" value="0" />
+            </div>
+
+            <label class="switch-row">
+              <span data-i18n="vignette">គែមងងឹតបែបកុន (Vignette)</span>
+              <input id="fxVignetteToggle" type="checkbox" />
+            </label>
+
+            <label class="switch-row">
+              <span data-i18n="flipHorizontal">ត្រឡប់វីដេអូឆ្វេង-ស្តាំ (Mirror)</span>
+              <input id="fxFlipToggle" type="checkbox" />
+            </label>
+
+            <div class="two-col-mini">
+              <div class="field-row">
+                <label data-i18n="fadeIn">Fade In (វិ.)</label>
+                <input id="fxFadeInInput" type="number" min="0" max="5" step="0.5" value="0" />
+              </div>
+              <div class="field-row">
+                <label data-i18n="fadeOut">Fade Out (វិ.)</label>
+                <input id="fxFadeOutInput" type="number" min="0" max="5" step="0.5" value="0" />
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <label class="switch-row">
+              <span data-i18n="burnSubtitles">បង្កប់អក្សរខ្មែរ (Subtitles) ក្នុងវីដេអូ</span>
+              <input id="burnSubsToggle" type="checkbox" />
+            </label>
+            <div class="two-col-mini">
+              <div class="field-row">
+                <label data-i18n="subFontSize">ទំហំអក្សរ</label>
+                <input id="subFontSizeInput" type="number" min="14" max="48" value="22" />
+              </div>
+              <div class="field-row">
+                <label data-i18n="subMarginV">គម្លាតបាត</label>
+                <input id="subMarginVInput" type="number" min="10" max="120" value="28" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Audio Mix & Export -->
+        <div class="tab-panel" id="tab-export">
+          <div class="panel-card">
+            <div class="section-label" data-i18n="audioMixTitle">លាយសំឡេងដើម និងសំឡេងខ្មែរ</div>
+
+            <div class="field-row">
+              <div class="label-split">
+                <label data-i18n="origVolume">សំឡេងដើម (BGM/SFX)</label>
+                <span id="origVolVal" class="mono-val">22%</span>
+              </div>
+              <input id="origVolSlider" type="range" min="0" max="1.2" step="0.02" value="0.22" />
+            </div>
+
+            <div class="field-row">
+              <div class="label-split">
+                <label data-i18n="dubVolume">សំឡេងបញ្ចូលខ្មែរ</label>
+                <span id="dubVolVal" class="mono-val">115%</span>
+              </div>
+              <input id="dubVolSlider" type="range" min="0.2" max="2.0" step="0.05" value="1.15" />
+            </div>
+
+            <label class="switch-row">
+              <span data-i18n="autoDuck">បន្ថយសំឡេងដើមស្វ័យប្រវត្តិពេលតួនិយាយ (Auto-Duck)</span>
+              <input id="autoDuckToggle" type="checkbox" checked />
+            </label>
+
+            <label class="switch-row">
+              <span data-i18n="autoFitTiming">សម្រួលល្បឿននិយាយឱ្យត្រូវពេលឈុត (Auto-Fit)</span>
+              <input id="autoFitToggle" type="checkbox" checked />
+            </label>
+          </div>
+
+          <div class="panel-card">
+            <div class="section-label" data-i18n="exportSettings">ការកំណត់នាំចេញ MP4</div>
+            <div class="field-row">
+              <label data-i18n="outputFilename">ឈ្មោះឯកសារ</label>
+              <input id="outputFilenameInput" type="text" value="khmer_dubbed_movie.mp4" />
+            </div>
+            <button id="exportMainBtn" class="btn btn-emerald btn-full btn-lg" data-i18n="startExportBtn">
+              🎬 ផលិត និងនាំចេញវីដេអូ MP4
+            </button>
+          </div>
+
+          <div id="exportResultBox" class="panel-card export-result hidden">
+            <div class="export-success-title" data-i18n="exportReady">✅ វីដេអូរួចរាល់!</div>
+            <p id="exportLocalPathText" class="hint-text mono-path"></p>
+            <div class="export-result-actions">
+              <a id="downloadExportLink" class="btn btn-primary btn-full" download data-i18n="downloadMp4">ទាញយក MP4</a>
+              <button id="revealFolderBtn" class="btn btn-secondary btn-full hidden" data-i18n="openFolder">បើកទីតាំងឯកសារ</button>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Bottom Status & Progress Footer -->
+    <footer class="statusbar">
+      <div class="status-left">
+        <span id="statusIndicator" class="status-dot ready"></span>
+        <span id="statusText">រួចរាល់សម្រាប់ការងារ</span>
+      </div>
+      <div class="status-progress-wrap hidden" id="progressWrap">
+        <div class="progress-track">
+          <div class="progress-fill" id="progressFill" style="width: 0%"></div>
+        </div>
+        <span id="progressPct" class="mono-val">0%</span>
+      </div>
+      <div class="status-right">
+        <span id="videoMetaText" class="hint-text">No video loaded</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Projects Modal -->
+  <div id="projectsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 data-i18n="savedProjects">គម្រោងដែលបានរក្សាទុក</h3>
+        <button id="closeProjectsModalBtn" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <div id="projectsList" class="modal-body"></div>
+      <div class="modal-footer">
+        <button id="newProjectModalBtn" class="btn btn-primary" data-i18n="createNewProject">+ បង្កើតគម្រោងថ្មី</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Hidden Audio Player for Line / Voice Previews -->
+  <audio id="previewAudioPlayer" hidden></audio>
+
+  <script src="/i18n.js?v=3"></script>
+  <script src="/app.js?v=3"></script>
+</body>
+</html>

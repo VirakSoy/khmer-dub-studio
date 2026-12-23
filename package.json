@@ -1,0 +1,42 @@
+{
+  "name": "khmer-dub-studio",
+  "version": "1.0.0",
+  "description": "Desktop Khmer Movie Dubbing Studio with Character Voices, Auto-Transcribe/Translate, Logo & Video Effects",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "electron .",
+    "backend": "python3 -m uvicorn backend.main:app --host 127.0.0.1 --port 8765",
+    "build:win": "electron-builder --win",
+    "build:mac": "electron-builder --mac",
+    "build:linux": "electron-builder --linux"
+  },
+  "build": {
+    "appId": "com.khmerdub.studio",
+    "productName": "KhmerDub Studio",
+    "files": [
+      "electron/**/*",
+      "frontend/**/*",
+      "backend/**/*",
+      "requirements.txt"
+    ],
+    "extraResources": [
+      {
+        "from": "backend",
+        "to": "backend"
+      }
+    ],
+    "win": {
+      "target": ["nsis", "portable"]
+    },
+    "mac": {
+      "target": ["dmg"]
+    },
+    "linux": {
+      "target": ["AppImage"]
+    }
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  }
+}
